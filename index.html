@@ -410,7 +410,7 @@
             box-shadow: var(--shadow-md);
             display: none;
             flex-direction: column;
-            min-width: 205px;
+            min-width: 215px;
             overflow: hidden;
             z-index: 100;
             transform-origin: top right;
@@ -897,11 +897,11 @@
                         <button class="dropdown-item" onclick="toggleAutoRetry()">🔄 自動重試：<span id="auto-retry-status">開啟</span></button>
                         <button class="dropdown-item" onclick="exportCurrentChat()">📥 匯出當前文本 (.txt)</button>
                         <button class="dropdown-item" onclick="downloadAllDataBackup()">📦 備份進度檔案 (.json)</button>
-                        <button class="dropdown-item" onclick="triggerRestoreFileInput()">🚀 匯入新增聊天窗 (.json)</button>
+                        <button class="dropdown-item" onclick="triggerRestoreFileInput()">🚀 匯入任意格式 (.json)</button>
                     </div>
                 </div>
 
-                <input type="file" id="restore-file-input" accept=".json" style="display: none;" onchange="handleRestoreFile(this)">
+                <input type="file" id="restore-file-input" accept=".json,application/json,text/plain" style="display: none;" onchange="handleRestoreFile(this)">
             </div>
         </div>
         
@@ -1723,72 +1723,326 @@
         document.getElementById('restore-file-input').click();
     }
 
-    function normalizeImportedRooms(parsedData, fallbackTitle) {
-        const normalizedList = [];
-
-        if (parsedData && parsedData.rooms) {
-            let rawRooms = parsedData.rooms;
-            if (typeof rawRooms === 'string') {
-                rawRooms = JSON.parse(rawRooms);
+    /* ============================================================
+       通用萬能 JSON 匯入解析器：支援任何結構、任何平台匯出的 JSON
+       ============================================================ */
+    function inferRoleFromRaw(rawRole, fallbackIndex = 0) {
+        if (rawRole !== undefined && rawRole !== null) {
+            const r = String(rawRole).toLowerCase().trim();
+            if (['user', 'human', 'author', 'me', 'player', 'client', 'prompt', 'input', 'question', 'q', '我', '作者', '使用者', '用戶', '問'].some(k => r === k || r.includes(k))) {
+                return 'user';
             }
-            if (rawRooms && typeof rawRooms === 'object' && !Array.isArray(rawRooms)) {
-                Object.keys(rawRooms).forEach(oldId => {
-                    const r = rawRooms[oldId];
-                    if (r && Array.isArray(r.messages)) {
-                        normalizedList.push({
-                            name: r.name || fallbackTitle,
-                            messages: r.messages
+            if (['model', 'assistant', 'ai', 'bot', 'gemini', 'gpt', 'claude', 'system', 'npc', 'character', 'char', 'response', 'output', 'answer', 'a', '回覆', '回答', '角色'].some(k => r === k || r.includes(k))) {
+                return 'ai';
+            }
+        }
+        return fallbackIndex % 2 === 0 ? 'user' : 'ai';
+    }
+
+    function extractTextFromAnyValue(val, depth = 0) {
+        if (val === null || val === undefined || depth > 8) return '';
+        if (typeof val === 'string') return val.trim();
+        if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+
+        if (Array.isArray(val)) {
+            return val
+                .map(item => extractTextFromAnyValue(item, depth + 1))
+                .filter(Boolean)
+                .join('\n');
+        }
+
+        if (typeof val === 'object') {
+            // 若本身已是本工具的 versions 結構
+            if (Array.isArray(val.versions) && val.versions.length > 0) {
+                const idx = typeof val.activeIndex === 'number' ? val.activeIndex : 0;
+                return extractTextFromAnyValue(val.versions[idx] ?? val.versions[0], depth + 1);
+            }
+
+            // Gemini / OpenAI / Claude 常見的內容欄位優先序
+            const priorityKeys = [
+                'text', 'content', 'parts', 'message', 'value', 'body',
+                'prompt', 'response', 'reply', 'output', 'input',
+                'answer', 'question', 'utterance', 'transcript', 'data'
+            ];
+
+            for (const key of priorityKeys) {
+                if (val[key] !== undefined && val[key] !== null) {
+                    const extracted = extractTextFromAnyValue(val[key], depth + 1);
+                    if (extracted) return extracted;
+                }
+            }
+        }
+        return '';
+    }
+
+    function parseSingleMessageObject(item, index = 0) {
+        if (typeof item === 'string') {
+            const clean = item.trim();
+            return clean ? { type: index % 2 === 0 ? 'user' : 'ai', versions: [clean], activeIndex: 0 } : null;
+        }
+        if (!item || typeof item !== 'object') return null;
+
+        // 已經是標準結構
+        if (Array.isArray(item.versions) && item.versions.length > 0) {
+            const cleanVersions = item.versions.map(v => extractTextFromAnyValue(v)).filter(Boolean);
+            if (cleanVersions.length === 0) return null;
+            return {
+                type: inferRoleFromRaw(item.type || item.role, index),
+                versions: cleanVersions,
+                activeIndex: Math.min(item.activeIndex || 0, cleanVersions.length - 1)
+            };
+        }
+
+        // 成對問答物件格式（例如 { prompt: "...", response: "..." } 或 { user: "...", ai: "..." } 或 { q: "...", a: "..." }）
+        const pairUserKeys = ['user', 'human', 'prompt', 'input', 'question', 'q', 'request'];
+        const pairAiKeys = ['ai', 'assistant', 'model', 'bot', 'response', 'reply', 'output', 'answer', 'a', 'completion'];
+        const foundUserKey = pairUserKeys.find(k => typeof item[k] === 'string' && item[k].trim());
+        const foundAiKey = pairAiKeys.find(k => typeof item[k] === 'string' && item[k].trim());
+
+        if (foundUserKey || foundAiKey) {
+            const pairResult = [];
+            if (foundUserKey) pairResult.push({ type: 'user', versions: [item[foundUserKey].trim()], activeIndex: 0 });
+            if (foundAiKey) pairResult.push({ type: 'ai', versions: [item[foundAiKey].trim()], activeIndex: 0 });
+            return pairResult;
+        }
+
+        // 單則訊息物件（支援 role / sender / author / from / type / speaker / is_user 等各種欄位）
+        let rawRole = item.type ?? item.role ?? item.sender ?? item.from ?? item.speaker ?? item.participant;
+        if (rawRole === undefined && item.author) {
+            rawRole = typeof item.author === 'object' ? (item.author.role || item.author.name) : item.author;
+        }
+        if (rawRole === undefined && typeof item.is_user === 'boolean') {
+            rawRole = item.is_user ? 'user' : 'ai';
+        }
+        if (rawRole === undefined && typeof item.isUser === 'boolean') {
+            rawRole = item.isUser ? 'user' : 'ai';
+        }
+
+        const text = extractTextFromAnyValue(item);
+        if (!text) return null;
+
+        return {
+            type: inferRoleFromRaw(rawRole, index),
+            versions: [text],
+            activeIndex: 0
+        };
+    }
+
+    // 支援 ChatGPT 官方匯出 mapping 樹狀結構
+    function extractChatGptMappingMessages(mapping) {
+        if (!mapping || typeof mapping !== 'object') return [];
+        const nodes = Object.values(mapping);
+        const childIds = new Set();
+        nodes.forEach(n => {
+            if (n && Array.isArray(n.children)) {
+                n.children.forEach(cid => childIds.add(cid));
+            }
+        });
+        let currentId = Object.keys(mapping).find(id => !childIds.has(id)) || Object.keys(mapping)[0];
+        const visited = new Set();
+        const result = [];
+
+        while (currentId && !visited.has(currentId)) {
+            visited.add(currentId);
+            const node = mapping[currentId];
+            if (node && node.message) {
+                const role = node.message.author?.role;
+                if (role === 'user' || role === 'assistant') {
+                    const text = extractTextFromAnyValue(node.message.content);
+                    if (text) {
+                        result.push({
+                            type: role === 'user' ? 'user' : 'ai',
+                            versions: [text],
+                            activeIndex: 0
                         });
                     }
-                });
+                }
+            }
+            currentId = (node && Array.isArray(node.children) && node.children.length > 0)
+                ? node.children[node.children.length - 1]
+                : null;
+        }
+        return result;
+    }
+
+    function normalizeMessageArray(arr) {
+        const output = [];
+        arr.forEach((item, idx) => {
+            const parsed = parseSingleMessageObject(item, idx);
+            if (Array.isArray(parsed)) {
+                output.push(...parsed);
+            } else if (parsed) {
+                output.push(parsed);
+            }
+        });
+        return output;
+    }
+
+    // 深度掃描任何未知結構的 JSON，把所有對話陣列或單一對話抽取成聊天室清單
+    function normalizeImportedRooms(parsedData, fallbackTitle, depth = 0) {
+        if (parsedData === null || parsedData === undefined || depth > 6) return [];
+
+        // 若是字串（例如雙重序列化的 JSON），嘗試再解析一次
+        if (typeof parsedData === 'string') {
+            try {
+                const inner = JSON.parse(parsedData);
+                return normalizeImportedRooms(inner, fallbackTitle, depth + 1);
+            } catch (_) {
+                const clean = parsedData.trim();
+                return clean ? [{ name: fallbackTitle, messages: [{ type: 'user', versions: [clean], activeIndex: 0 }] }] : [];
             }
         }
-        else if (parsedData && Array.isArray(parsedData.messages)) {
-            const convertedMessages = parsedData.messages.map(m => {
-                if (m.versions && Array.isArray(m.versions)) return m;
-                const roleType = (m.type === 'user' || m.role === 'user') ? 'user' : 'ai';
-                const text = m.text || m.content || (m.parts && m.parts[0]?.text) || '';
-                return { type: roleType, versions: [text], activeIndex: 0 };
-            }).filter(m => m.versions[0]);
 
-            normalizedList.push({
-                name: parsedData.name || parsedData.title || fallbackTitle,
-                messages: convertedMessages
+        // 情況 1：陣列結構
+        if (Array.isArray(parsedData)) {
+            if (parsedData.length === 0) return [];
+
+            // 檢查陣列裡的元素是否本身就是「多個聊天室」（每個元素都包含 messages / mapping / chat_messages / contents 等）
+            const subRooms = [];
+            parsedData.forEach((el, idx) => {
+                if (el && typeof el === 'object') {
+                    const subTitle = el.name || el.title || el.topic || el.subject || `${fallbackTitle} (${idx + 1})`;
+                    if (el.mapping) {
+                        const msgs = extractChatGptMappingMessages(el.mapping);
+                        if (msgs.length > 0) subRooms.push({ name: subTitle, messages: msgs });
+                    } else if (Array.isArray(el.messages) || Array.isArray(el.chat_messages) || Array.isArray(el.contents) || Array.isArray(el.history) || Array.isArray(el.turns)) {
+                        const rawArr = el.messages || el.chat_messages || el.contents || el.history || el.turns;
+                        const msgs = normalizeMessageArray(rawArr);
+                        if (msgs.length > 0) subRooms.push({ name: subTitle, messages: msgs });
+                    }
+                }
             });
-        }
-        else if (Array.isArray(parsedData)) {
-            const convertedMessages = parsedData.map(m => {
-                if (m.versions && Array.isArray(m.versions)) return m;
-                const roleType = (m.type === 'user' || m.role === 'user') ? 'user' : 'ai';
-                const text = m.text || m.content || (m.parts && m.parts[0]?.text) || '';
-                return { type: roleType, versions: [text], activeIndex: 0 };
-            }).filter(m => m.versions[0]);
+            if (subRooms.length > 0) return subRooms;
 
-            if (convertedMessages.length > 0) {
-                normalizedList.push({
-                    name: fallbackTitle,
-                    messages: convertedMessages
-                });
+            // 否則把整個陣列當作單一聊天室的訊息列表
+            const directMessages = normalizeMessageArray(parsedData);
+            if (directMessages.length > 0) {
+                return [{ name: fallbackTitle, messages: directMessages }];
+            }
+            return [];
+        }
+
+        // 情況 2：物件結構
+        if (typeof parsedData === 'object') {
+            const roomTitle = parsedData.name || parsedData.title || parsedData.topic || parsedData.subject || fallbackTitle;
+
+            // 2A：本工具備份格式（{ rooms: ... }）
+            if (parsedData.rooms !== undefined) {
+                let rawRooms = parsedData.rooms;
+                if (typeof rawRooms === 'string') {
+                    try { rawRooms = JSON.parse(rawRooms); } catch (_) {}
+                }
+                if (rawRooms && typeof rawRooms === 'object' && !Array.isArray(rawRooms)) {
+                    const list = [];
+                    Object.keys(rawRooms).forEach((oldId, idx) => {
+                        const r = rawRooms[oldId];
+                        if (r && Array.isArray(r.messages)) {
+                            const msgs = normalizeMessageArray(r.messages);
+                            if (msgs.length > 0 || r.messages.length === 0) {
+                                list.push({
+                                    name: r.name || `${fallbackTitle} (${idx + 1})`,
+                                    messages: msgs
+                                });
+                            }
+                        }
+                    });
+                    if (list.length > 0) return list;
+                } else if (Array.isArray(rawRooms)) {
+                    return normalizeImportedRooms(rawRooms, fallbackTitle, depth + 1);
+                }
+            }
+
+            // 2B：ChatGPT mapping 格式
+            if (parsedData.mapping && typeof parsedData.mapping === 'object') {
+                const msgs = extractChatGptMappingMessages(parsedData.mapping);
+                if (msgs.length > 0) return [{ name: roomTitle, messages: msgs }];
+            }
+
+            // 2C：Google AI Studio 匯出格式（chunkedPrompt.chunks）
+            if (parsedData.chunkedPrompt && Array.isArray(parsedData.chunkedPrompt.chunks)) {
+                const msgs = normalizeMessageArray(parsedData.chunkedPrompt.chunks);
+                if (msgs.length > 0) return [{ name: roomTitle, messages: msgs }];
+            }
+
+            // 2D：常見訊息陣列欄位（messages / chat_messages / contents / history / dialogue / turns / items / records / logs）
+            const msgArrayKeys = [
+                'messages', 'chat_messages', 'contents', 'history',
+                'dialogue', 'dialogues', 'turns', 'entries',
+                'items', 'records', 'logs', 'thread', 'prompts'
+            ];
+            for (const key of msgArrayKeys) {
+                if (Array.isArray(parsedData[key])) {
+                    const msgs = normalizeMessageArray(parsedData[key]);
+                    if (msgs.length > 0) {
+                        return [{ name: roomTitle, messages: msgs }];
+                    }
+                }
+            }
+
+            // 2E：包裹多聊天室的外層欄位（conversations / chats / sessions / data / export / threads）
+            const containerKeys = ['conversations', 'chats', 'sessions', 'threads', 'data', 'export', 'result'];
+            for (const key of containerKeys) {
+                if (parsedData[key] !== undefined) {
+                    const nested = normalizeImportedRooms(parsedData[key], roomTitle, depth + 1);
+                    if (nested.length > 0) return nested;
+                }
+            }
+
+            // 2F：萬用保底——將任意未知結構 JSON 的所有字串內容整理成可讀對話紀錄匯入，確保「任何 JSON 格式」都能成功建立新聊天窗
+            const fallbackLines = [];
+            function collectAnyStrings(obj, prefix = '', d = 0) {
+                if (d > 6 || obj === null || obj === undefined) return;
+                if (typeof obj === 'string') {
+                    const s = obj.trim();
+                    if (s) fallbackLines.push(prefix ? `【${prefix}】\n${s}` : s);
+                } else if (Array.isArray(obj)) {
+                    obj.forEach((v, i) => collectAnyStrings(v, prefix, d + 1));
+                } else if (typeof obj === 'object') {
+                    Object.keys(obj).forEach(k => {
+                        collectAnyStrings(obj[k], k, d + 1);
+                    });
+                }
+            }
+            collectAnyStrings(parsedData);
+
+            if (fallbackLines.length > 0) {
+                const fallbackMsgs = fallbackLines.map((line, i) => ({
+                    type: i % 2 === 0 ? 'user' : 'ai',
+                    versions: [line],
+                    activeIndex: 0
+                }));
+                return [{ name: roomTitle, messages: fallbackMsgs }];
             }
         }
 
-        return normalizedList;
+        return [];
     }
 
     function handleRestoreFile(input) {
         const file = input.files[0];
         if (!file) return;
 
-        const baseFileName = file.name.replace(/\.json$/i, '') || '匯入故事線';
+        const baseFileName = file.name.replace(/\.[^/.]+$/, '') || '匯入故事線';
         const reader = new FileReader();
 
         reader.onload = function(e) {
             try {
-                const parsedData = JSON.parse(e.target.result);
+                const rawText = e.target.result.trim();
+                let parsedData;
+
+                try {
+                    parsedData = JSON.parse(rawText);
+                } catch (_) {
+                    // 支援 JSONL（每行一個 JSON 物件）格式
+                    const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+                    const jsonlItems = lines.map(line => JSON.parse(line));
+                    parsedData = jsonlItems;
+                }
+
                 const importedRooms = normalizeImportedRooms(parsedData, `📥 ${baseFileName}`);
 
                 if (importedRooms.length === 0) {
-                    alert("格式不符或檔案內沒有可匯入的對話紀錄，請上傳正確的 .json 備份檔案。");
+                    alert("此 JSON 檔案為空，沒有可匯入的文字內容。");
                     input.value = '';
                     return;
                 }
@@ -1804,7 +2058,7 @@
                     lastCreatedId = newId;
                 });
 
-                if (parsedData.memory && parsedData.memory.trim()) {
+                if (parsedData && typeof parsedData === 'object' && typeof parsedData.memory === 'string' && parsedData.memory.trim()) {
                     const currentMemory = (localStorage.getItem('pink_writer_memory') || '').trim();
                     if (!currentMemory) {
                         localStorage.setItem('pink_writer_memory', parsedData.memory.trim());
@@ -1828,7 +2082,7 @@
                 alert(`✨ 成功匯入 ${importedRooms.length} 個新聊天窗，原有聊天室皆已完整保留！`);
             } catch (err) {
                 console.error(err);
-                alert("檔案讀取失敗，請確認檔案為有效的 JSON 格式。");
+                alert("檔案解析失敗，請確認檔案內為有效的 JSON 或 JSONL 文字結構。");
             }
             input.value = '';
         };
