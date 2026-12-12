@@ -1724,6 +1724,37 @@
     }
 
     /* ============================================================
+       清理 HTML 標籤、屬性與實體（去除 dir="ltr" data-path-to-node="0"> 等雜訊）
+       ============================================================ */
+    function stripHtmlNoise(rawStr) {
+        if (typeof rawStr !== 'string') return '';
+        let s = rawStr;
+
+        // 1. 移除殘留的孤立標籤屬性片段，例如：dir="ltr" data-path-to-node="0"> 或 class="foo" >
+        s = s.replace(/\b(?:dir|data-[a-zA-Z0-9_-]+|class|id|style|lang|aria-[a-zA-Z0-9_-]+)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)\s*\/?>?/gi, '');
+
+        // 2. 將換行相關標籤轉為換行符號
+        s = s.replace(/<\s*br\s*\/?>/gi, '\n');
+        s = s.replace(/<\/\s*(?:p|div|li|h[1-6]|blockquote|tr|section|article|pre)\s*>/gi, '\n');
+
+        // 3. 透過 DOMParser 萃取純文字，確保所有合法 HTML 標籤與屬性皆被乾淨移除
+        try {
+            const parser = new DOMParser();
+            const doc = parser.parseFromString(`<div>${s}</div>`, 'text/html');
+            s = doc.body.textContent || '';
+        } catch (_) {
+            s = s.replace(/<[^>]*>/g, '');
+        }
+
+        // 4. 移除可能殘留的 < 或 > 孤立符號包圍片段
+        s = s.replace(/<[^>]*>/g, '');
+        s = s.replace(/\r\n/g, '\n');
+        s = s.replace(/\n{3,}/g, '\n\n');
+
+        return s.trim();
+    }
+
+    /* ============================================================
        通用萬能 JSON 匯入解析器：支援任何結構、任何平台匯出的 JSON
        ============================================================ */
     function inferRoleFromRaw(rawRole, fallbackIndex = 0) {
@@ -1741,7 +1772,7 @@
 
     function extractTextFromAnyValue(val, depth = 0) {
         if (val === null || val === undefined || depth > 8) return '';
-        if (typeof val === 'string') return val.trim();
+        if (typeof val === 'string') return stripHtmlNoise(val);
         if (typeof val === 'number' || typeof val === 'boolean') return String(val);
 
         if (Array.isArray(val)) {
@@ -1752,13 +1783,11 @@
         }
 
         if (typeof val === 'object') {
-            // 若本身已是本工具的 versions 結構
             if (Array.isArray(val.versions) && val.versions.length > 0) {
                 const idx = typeof val.activeIndex === 'number' ? val.activeIndex : 0;
                 return extractTextFromAnyValue(val.versions[idx] ?? val.versions[0], depth + 1);
             }
 
-            // Gemini / OpenAI / Claude 常見的內容欄位優先序
             const priorityKeys = [
                 'text', 'content', 'parts', 'message', 'value', 'body',
                 'prompt', 'response', 'reply', 'output', 'input',
@@ -1777,12 +1806,11 @@
 
     function parseSingleMessageObject(item, index = 0) {
         if (typeof item === 'string') {
-            const clean = item.trim();
+            const clean = stripHtmlNoise(item);
             return clean ? { type: index % 2 === 0 ? 'user' : 'ai', versions: [clean], activeIndex: 0 } : null;
         }
         if (!item || typeof item !== 'object') return null;
 
-        // 已經是標準結構
         if (Array.isArray(item.versions) && item.versions.length > 0) {
             const cleanVersions = item.versions.map(v => extractTextFromAnyValue(v)).filter(Boolean);
             if (cleanVersions.length === 0) return null;
@@ -1793,20 +1821,18 @@
             };
         }
 
-        // 成對問答物件格式（例如 { prompt: "...", response: "..." } 或 { user: "...", ai: "..." } 或 { q: "...", a: "..." }）
         const pairUserKeys = ['user', 'human', 'prompt', 'input', 'question', 'q', 'request'];
         const pairAiKeys = ['ai', 'assistant', 'model', 'bot', 'response', 'reply', 'output', 'answer', 'a', 'completion'];
-        const foundUserKey = pairUserKeys.find(k => typeof item[k] === 'string' && item[k].trim());
-        const foundAiKey = pairAiKeys.find(k => typeof item[k] === 'string' && item[k].trim());
+        const foundUserKey = pairUserKeys.find(k => typeof item[k] === 'string' && stripHtmlNoise(item[k]));
+        const foundAiKey = pairAiKeys.find(k => typeof item[k] === 'string' && stripHtmlNoise(item[k]));
 
         if (foundUserKey || foundAiKey) {
             const pairResult = [];
-            if (foundUserKey) pairResult.push({ type: 'user', versions: [item[foundUserKey].trim()], activeIndex: 0 });
-            if (foundAiKey) pairResult.push({ type: 'ai', versions: [item[foundAiKey].trim()], activeIndex: 0 });
+            if (foundUserKey) pairResult.push({ type: 'user', versions: [stripHtmlNoise(item[foundUserKey])], activeIndex: 0 });
+            if (foundAiKey) pairResult.push({ type: 'ai', versions: [stripHtmlNoise(item[foundAiKey])], activeIndex: 0 });
             return pairResult;
         }
 
-        // 單則訊息物件（支援 role / sender / author / from / type / speaker / is_user 等各種欄位）
         let rawRole = item.type ?? item.role ?? item.sender ?? item.from ?? item.speaker ?? item.participant;
         if (rawRole === undefined && item.author) {
             rawRole = typeof item.author === 'object' ? (item.author.role || item.author.name) : item.author;
@@ -1828,7 +1854,6 @@
         };
     }
 
-    // 支援 ChatGPT 官方匯出 mapping 樹狀結構
     function extractChatGptMappingMessages(mapping) {
         if (!mapping || typeof mapping !== 'object') return [];
         const nodes = Object.values(mapping);
@@ -1878,30 +1903,26 @@
         return output;
     }
 
-    // 深度掃描任何未知結構的 JSON，把所有對話陣列或單一對話抽取成聊天室清單
     function normalizeImportedRooms(parsedData, fallbackTitle, depth = 0) {
         if (parsedData === null || parsedData === undefined || depth > 6) return [];
 
-        // 若是字串（例如雙重序列化的 JSON），嘗試再解析一次
         if (typeof parsedData === 'string') {
             try {
                 const inner = JSON.parse(parsedData);
                 return normalizeImportedRooms(inner, fallbackTitle, depth + 1);
             } catch (_) {
-                const clean = parsedData.trim();
+                const clean = stripHtmlNoise(parsedData);
                 return clean ? [{ name: fallbackTitle, messages: [{ type: 'user', versions: [clean], activeIndex: 0 }] }] : [];
             }
         }
 
-        // 情況 1：陣列結構
         if (Array.isArray(parsedData)) {
             if (parsedData.length === 0) return [];
 
-            // 檢查陣列裡的元素是否本身就是「多個聊天室」（每個元素都包含 messages / mapping / chat_messages / contents 等）
             const subRooms = [];
             parsedData.forEach((el, idx) => {
                 if (el && typeof el === 'object') {
-                    const subTitle = el.name || el.title || el.topic || el.subject || `${fallbackTitle} (${idx + 1})`;
+                    const subTitle = stripHtmlNoise(el.name || el.title || el.topic || el.subject || `${fallbackTitle} (${idx + 1})`);
                     if (el.mapping) {
                         const msgs = extractChatGptMappingMessages(el.mapping);
                         if (msgs.length > 0) subRooms.push({ name: subTitle, messages: msgs });
@@ -1914,7 +1935,6 @@
             });
             if (subRooms.length > 0) return subRooms;
 
-            // 否則把整個陣列當作單一聊天室的訊息列表
             const directMessages = normalizeMessageArray(parsedData);
             if (directMessages.length > 0) {
                 return [{ name: fallbackTitle, messages: directMessages }];
@@ -1922,11 +1942,9 @@
             return [];
         }
 
-        // 情況 2：物件結構
         if (typeof parsedData === 'object') {
-            const roomTitle = parsedData.name || parsedData.title || parsedData.topic || parsedData.subject || fallbackTitle;
+            const roomTitle = stripHtmlNoise(parsedData.name || parsedData.title || parsedData.topic || parsedData.subject || fallbackTitle) || fallbackTitle;
 
-            // 2A：本工具備份格式（{ rooms: ... }）
             if (parsedData.rooms !== undefined) {
                 let rawRooms = parsedData.rooms;
                 if (typeof rawRooms === 'string') {
@@ -1940,7 +1958,7 @@
                             const msgs = normalizeMessageArray(r.messages);
                             if (msgs.length > 0 || r.messages.length === 0) {
                                 list.push({
-                                    name: r.name || `${fallbackTitle} (${idx + 1})`,
+                                    name: stripHtmlNoise(r.name || `${fallbackTitle} (${idx + 1})`),
                                     messages: msgs
                                 });
                             }
@@ -1952,19 +1970,16 @@
                 }
             }
 
-            // 2B：ChatGPT mapping 格式
             if (parsedData.mapping && typeof parsedData.mapping === 'object') {
                 const msgs = extractChatGptMappingMessages(parsedData.mapping);
                 if (msgs.length > 0) return [{ name: roomTitle, messages: msgs }];
             }
 
-            // 2C：Google AI Studio 匯出格式（chunkedPrompt.chunks）
             if (parsedData.chunkedPrompt && Array.isArray(parsedData.chunkedPrompt.chunks)) {
                 const msgs = normalizeMessageArray(parsedData.chunkedPrompt.chunks);
                 if (msgs.length > 0) return [{ name: roomTitle, messages: msgs }];
             }
 
-            // 2D：常見訊息陣列欄位（messages / chat_messages / contents / history / dialogue / turns / items / records / logs）
             const msgArrayKeys = [
                 'messages', 'chat_messages', 'contents', 'history',
                 'dialogue', 'dialogues', 'turns', 'entries',
@@ -1979,7 +1994,6 @@
                 }
             }
 
-            // 2E：包裹多聊天室的外層欄位（conversations / chats / sessions / data / export / threads）
             const containerKeys = ['conversations', 'chats', 'sessions', 'threads', 'data', 'export', 'result'];
             for (const key of containerKeys) {
                 if (parsedData[key] !== undefined) {
@@ -1988,18 +2002,17 @@
                 }
             }
 
-            // 2F：萬用保底——將任意未知結構 JSON 的所有字串內容整理成可讀對話紀錄匯入，確保「任何 JSON 格式」都能成功建立新聊天窗
             const fallbackLines = [];
             function collectAnyStrings(obj, prefix = '', d = 0) {
                 if (d > 6 || obj === null || obj === undefined) return;
                 if (typeof obj === 'string') {
-                    const s = obj.trim();
+                    const s = stripHtmlNoise(obj);
                     if (s) fallbackLines.push(prefix ? `【${prefix}】\n${s}` : s);
                 } else if (Array.isArray(obj)) {
                     obj.forEach((v, i) => collectAnyStrings(v, prefix, d + 1));
                 } else if (typeof obj === 'object') {
                     Object.keys(obj).forEach(k => {
-                        collectAnyStrings(obj[k], k, d + 1);
+                        collectAnyStrings(obj[k], stripHtmlNoise(k), d + 1);
                     });
                 }
             }
@@ -2022,7 +2035,7 @@
         const file = input.files[0];
         if (!file) return;
 
-        const baseFileName = file.name.replace(/\.[^/.]+$/, '') || '匯入故事線';
+        const baseFileName = stripHtmlNoise(file.name.replace(/\.[^/.]+$/, '')) || '匯入故事線';
         const reader = new FileReader();
 
         reader.onload = function(e) {
@@ -2033,7 +2046,6 @@
                 try {
                     parsedData = JSON.parse(rawText);
                 } catch (_) {
-                    // 支援 JSONL（每行一個 JSON 物件）格式
                     const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
                     const jsonlItems = lines.map(line => JSON.parse(line));
                     parsedData = jsonlItems;
@@ -2058,14 +2070,15 @@
                     lastCreatedId = newId;
                 });
 
-                if (parsedData && typeof parsedData === 'object' && typeof parsedData.memory === 'string' && parsedData.memory.trim()) {
+                if (parsedData && typeof parsedData === 'object' && typeof parsedData.memory === 'string' && stripHtmlNoise(parsedData.memory)) {
+                    const cleanedMemory = stripHtmlNoise(parsedData.memory);
                     const currentMemory = (localStorage.getItem('pink_writer_memory') || '').trim();
                     if (!currentMemory) {
-                        localStorage.setItem('pink_writer_memory', parsedData.memory.trim());
-                        document.getElementById('memory-input').value = parsedData.memory.trim();
-                    } else if (currentMemory !== parsedData.memory.trim()) {
+                        localStorage.setItem('pink_writer_memory', cleanedMemory);
+                        document.getElementById('memory-input').value = cleanedMemory;
+                    } else if (currentMemory !== cleanedMemory) {
                         if (confirm("匯入的檔案中含有「核心故事設定記憶庫」內容，要將它附加到你現有的記憶庫後方嗎？（按「取消」則保留你原本的記憶庫不變）")) {
-                            const mergedMemory = `${currentMemory}\n\n${parsedData.memory.trim()}`;
+                            const mergedMemory = `${currentMemory}\n\n${cleanedMemory}`;
                             localStorage.setItem('pink_writer_memory', mergedMemory);
                             document.getElementById('memory-input').value = mergedMemory;
                         }
