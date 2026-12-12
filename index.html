@@ -1760,6 +1760,13 @@
         'model', 'model_name', 'modelname', 'status', 'error', 'count', 'total'
     ]);
 
+    function isLikelyMetadataString(str) {
+        if (!str) return true;
+        if (/^gemini-conversation$/i.test(str.trim())) return true;
+        if (/^\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(\.\d+)?z?$/i.test(str.trim())) return true;
+        return false;
+    }
+
     function inferRoleFromRaw(rawRole, fallbackIndex = 0) {
         if (rawRole !== undefined && rawRole !== null) {
             const r = String(rawRole).toLowerCase().trim();
@@ -1774,8 +1781,11 @@
     }
 
     function extractTextFromAnyValue(val, depth = 0) {
-        if (val === null || val === undefined || depth > 10) return '';
-        if (typeof val === 'string') return stripHtmlNoise(val);
+        if (val === null || val === undefined || depth > 12) return '';
+        if (typeof val === 'string') {
+            const cleaned = stripHtmlNoise(val);
+            return isLikelyMetadataString(cleaned) ? '' : cleaned;
+        }
         if (typeof val === 'number' || typeof val === 'boolean') return '';
 
         if (Array.isArray(val)) {
@@ -1804,7 +1814,6 @@
                 }
             }
 
-            // 若沒有命中優先欄位，檢查非 metadata 欄位的文字
             for (const key of Object.keys(val)) {
                 if (META_ONLY_KEYS.has(key.toLowerCase())) continue;
                 const extracted = extractTextFromAnyValue(val[key], depth + 1);
@@ -1817,7 +1826,8 @@
     function parseSingleMessageObject(item, index = 0) {
         if (typeof item === 'string') {
             const clean = stripHtmlNoise(item);
-            return clean ? { type: index % 2 === 0 ? 'user' : 'ai', versions: [clean], activeIndex: 0 } : null;
+            if (!clean || isLikelyMetadataString(clean)) return null;
+            return { type: index % 2 === 0 ? 'user' : 'ai', versions: [clean], activeIndex: 0 };
         }
         if (!item || typeof item !== 'object') return null;
 
@@ -1833,8 +1843,8 @@
 
         const pairUserKeys = ['user', 'human', 'prompt', 'input', 'question', 'q', 'request'];
         const pairAiKeys = ['ai', 'assistant', 'model', 'bot', 'response', 'reply', 'output', 'answer', 'a', 'completion'];
-        const foundUserKey = pairUserKeys.find(k => typeof item[k] === 'string' && stripHtmlNoise(item[k]));
-        const foundAiKey = pairAiKeys.find(k => typeof item[k] === 'string' && stripHtmlNoise(item[k]));
+        const foundUserKey = pairUserKeys.find(k => typeof item[k] === 'string' && stripHtmlNoise(item[k]) && !isLikelyMetadataString(stripHtmlNoise(item[k])));
+        const foundAiKey = pairAiKeys.find(k => typeof item[k] === 'string' && stripHtmlNoise(item[k]) && !isLikelyMetadataString(stripHtmlNoise(item[k])));
 
         if (foundUserKey || foundAiKey) {
             const pairResult = [];
@@ -1913,9 +1923,8 @@
         return output;
     }
 
-    // 深度尋找所有包含對話訊息的陣列（不管外層 key 叫什麼名字）
     function findAllMessageArraysDeep(node, depth = 0, found = []) {
-        if (!node || depth > 8) return found;
+        if (!node || depth > 10) return found;
 
         if (Array.isArray(node) && node.length > 0) {
             const parsed = normalizeMessageArray(node);
@@ -1945,7 +1954,8 @@
                 return normalizeImportedRooms(inner, fallbackTitle, depth + 1);
             } catch (_) {
                 const clean = stripHtmlNoise(parsedData);
-                return clean ? [{ name: fallbackTitle, messages: [{ type: 'user', versions: [clean], activeIndex: 0 }] }] : [];
+                if (!clean || isLikelyMetadataString(clean)) return [];
+                return [{ name: fallbackTitle, messages: [{ type: 'user', versions: [clean], activeIndex: 0 }] }];
             }
         }
 
@@ -1984,7 +1994,10 @@
         }
 
         if (typeof parsedData === 'object') {
-            const roomTitle = stripHtmlNoise(parsedData.name || parsedData.title || parsedData.topic || parsedData.subject || fallbackTitle) || fallbackTitle;
+            const rawTitleCandidate = stripHtmlNoise(parsedData.name || parsedData.title || parsedData.topic || parsedData.subject || '');
+            const roomTitle = (rawTitleCandidate && !isLikelyMetadataString(rawTitleCandidate))
+                ? rawTitleCandidate
+                : fallbackTitle;
 
             if (parsedData.rooms !== undefined) {
                 let rawRooms = parsedData.rooms;
@@ -2043,7 +2056,6 @@
                 }
             }
 
-            // 深度搜尋任意巢狀層級裡的對話訊息陣列（排除 title / exportedAt 等 metadata）
             const deepArrays = findAllMessageArraysDeep(parsedData);
             if (deepArrays.length > 0) {
                 return deepArrays.map((msgs, i) => ({
@@ -2052,13 +2064,15 @@
                 }));
             }
 
-            // 最後保底：只抓非 metadata 欄位的長字串內容，絕不把 title / exportedAt 塞進對話
-            const fallbackLines = [];
+            // 最後保底：抓出物件內所有非 metadata 的文字片段，並按段落拆分為多則訊息
+            const fallbackBlocks = [];
             function collectNonMetaStrings(obj, d = 0) {
-                if (d > 8 || obj === null || obj === undefined) return;
+                if (d > 10 || obj === null || obj === undefined) return;
                 if (typeof obj === 'string') {
                     const s = stripHtmlNoise(obj);
-                    if (s) fallbackLines.push(s);
+                    if (s && !isLikelyMetadataString(s)) {
+                        fallbackBlocks.push(s);
+                    }
                 } else if (Array.isArray(obj)) {
                     obj.forEach(v => collectNonMetaStrings(v, d + 1));
                 } else if (typeof obj === 'object') {
@@ -2070,8 +2084,8 @@
             }
             collectNonMetaStrings(parsedData);
 
-            if (fallbackLines.length > 0) {
-                const fallbackMsgs = fallbackLines.map((line, i) => ({
+            if (fallbackBlocks.length > 0) {
+                const fallbackMsgs = fallbackBlocks.map((line, i) => ({
                     type: i % 2 === 0 ? 'user' : 'ai',
                     versions: [line],
                     activeIndex: 0
