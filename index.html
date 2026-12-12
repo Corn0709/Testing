@@ -1739,48 +1739,29 @@
         return fallbackIndex % 2 === 0 ? 'user' : 'ai';
     }
 
+
     // 將匯入內容中的 HTML 標籤、Google 擴充功能屬性與 HTML entity 清理成純文字
     function cleanImportedPlainText(value) {
         if (value === null || value === undefined) return '';
-
         let text = String(value);
-
-        // 先移除 script / style 等不應出現在對話文字中的內容
         text = text.replace(/<\s*(script|style|noscript)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '');
-
-        // Google 擴充功能偶爾會留下不完整的屬性片段
-        text = text.replace(
-            /\b(?:dir|data-[\w:-]+|aria-[\w:-]+|class|style|id|lang|role)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)\s*>/gi,
-            ''
-        );
-
-        // 若內容確實含有 HTML 標籤，轉成文字並保留段落換行
         if (/<\/?(?:p|div|span|br|li|ul|ol|h[1-6]|blockquote|pre|section|article|table|tr|td|th)\b[^>]*>/i.test(text)) {
             const parser = new DOMParser();
             const doc = parser.parseFromString(text, 'text/html');
-
             doc.querySelectorAll('script, style, noscript').forEach(node => node.remove());
-
             doc.querySelectorAll('br').forEach(node => node.replaceWith('\n'));
             doc.querySelectorAll('p, div, li, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, pre, section, article, tr').forEach(node => {
                 node.insertAdjacentText('beforebegin', '\n');
                 node.insertAdjacentText('afterend', '\n');
             });
-
             text = doc.body.textContent || '';
         } else {
-            // 處理零散標籤與殘留的 HTML 屬性
             text = text.replace(/<\/?[a-z][a-z0-9:-]*(?:\s+[^<>]*?)?\s*\/?>/gi, '');
-            text = text.replace(/(?:\b(?:dir|data-[\w:-]+|aria-[\w:-]+|class|style|id|lang|role)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)\s*)+/gi, '');
         }
-
-        // 解碼 HTML entities，例如 &amp;、&nbsp;、&lt;、&#39;
         const decoder = document.createElement('textarea');
         decoder.innerHTML = text;
         text = decoder.value;
-
-        return text
-            .replace(/\u00a0/g, ' ')
+        return text.replace(/\u00a0/g, ' ')
             .replace(/\r\n?/g, '\n')
             .replace(/[ \t]+\n/g, '\n')
             .replace(/\n[ \t]+/g, '\n')
@@ -1851,11 +1832,11 @@
         if (foundUserKey || foundAiKey) {
             const pairResult = [];
             if (foundUserKey) {
-                const userText = cleanImportedPlainText(item[foundUserKey]);
+                const userText = extractTextFromAnyValue(item[foundUserKey]);
                 if (userText) pairResult.push({ type: 'user', versions: [userText], activeIndex: 0 });
             }
             if (foundAiKey) {
-                const aiText = cleanImportedPlainText(item[foundAiKey]);
+                const aiText = extractTextFromAnyValue(item[foundAiKey]);
                 if (aiText) pairResult.push({ type: 'ai', versions: [aiText], activeIndex: 0 });
             }
             return pairResult;
@@ -2021,7 +2002,7 @@
 
             // 2D：常見訊息陣列欄位（messages / chat_messages / contents / history / dialogue / turns / items / records / logs）
             const msgArrayKeys = [
-                'messages', 'chat_messages', 'contents', 'history',
+                'messages', 'chat_messages', 'contents', 'history', 'conversation',
                 'dialogue', 'dialogues', 'turns', 'entries',
                 'items', 'records', 'logs', 'thread', 'prompts'
             ];
@@ -2048,7 +2029,7 @@
             function collectAnyStrings(obj, prefix = '', d = 0) {
                 if (d > 6 || obj === null || obj === undefined) return;
                 if (typeof obj === 'string') {
-                    const s = cleanImportedPlainText(obj);
+                    const s = obj.trim();
                     if (s) fallbackLines.push(prefix ? `【${prefix}】\n${s}` : s);
                 } else if (Array.isArray(obj)) {
                     obj.forEach((v, i) => collectAnyStrings(v, prefix, d + 1));
